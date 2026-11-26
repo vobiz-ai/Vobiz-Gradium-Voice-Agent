@@ -4,8 +4,6 @@ A real-time phone agent on a [Vobiz](https://vobiz.ai) number. **Gemini Live** l
 caller, decides when they have finished and writes the reply; **[Gradium](https://gradium.ai)**
 speaks it. Callers can interrupt at any time, and background noise does not cut the agent off.
 
-**On real calls, the agent starts speaking 1.1–1.7 s after the caller stops.**
-
 | | |
 |---|---|
 | Telephony | Vobiz bidirectional `<Stream>`, 8 kHz mu-law |
@@ -19,7 +17,6 @@ speaks it. Callers can interrupt at any time, and background noise does not cut 
 ## Contents
 
 - [How it works](#how-it-works)
-- [Latency](#latency)
 - [Features](#features)
 - [Quick start](#quick-start)
 - [Making calls](#making-calls)
@@ -87,44 +84,6 @@ sequenceDiagram
     G-->>B: generation_complete
     B->>T: end_of_stream
     B->>V: checkpoint
-```
-
----
-
-## Latency
-
-Measured on five real calls to an Indian mobile through Vobiz's Mumbai media servers, from the
-caller's last spoken frame to the first agent audio sent back to Vobiz:
-
-| Step | Time |
-|---|---|
-| Gemini waits for the caller's pause | 500 ms (`SILENCE_MS`) |
-| Gemini starts the reply | 350–550 ms |
-| Gradium starts speaking | 450–650 ms |
-| **Caller stops → agent speaks** | **1.1–1.7 s** |
-
-The previous version of this agent, a chain of separate speech-to-text, text model and
-text-to-speech services, took **2.5–3 s**.
-
-What keeps it fast:
-
-- **One Gemini Live session** replaces three separate services.
-- **Gradium sockets are opened before each turn.** Opening one from India costs ~600 ms (TCP, TLS,
-  setup); a ready spare is kept open and refreshed every ~15 s.
-- **Reply words stream to Gradium as they arrive**, so it starts speaking while Gemini is still
-  writing.
-- **The Gradium request closes on `generation_complete`.** Gemini's `turn_complete` arrives only
-  after its own (discarded) audio would have finished playing, which used to add 3–4 s to short
-  replies.
-- **No resampling on the way out**: Gradium returns 8 kHz mu-law, exactly what Vobiz plays.
-
-Each turn is logged, so you can see where the time goes:
-
-```
-caller: What are you doing by the way? What's your name?
-turn 2: caller stopped -> first reply text 820 ms
-turn 2: caller stopped -> first audio sent 1308 ms (Gradium 487 ms after first text)
-turn 2: reply text arrived in 5 chunks over 466 ms
 ```
 
 ---
@@ -320,8 +279,8 @@ threshold and peak level, for tuning `BARGE_IN_MS`.
 - Calls are billed by Vobiz; speech by Gradium; Gemini Live by Google.
 - **Gemini's own audio is generated and billed but not played**: only its transcript goes to
   Gradium. That is the price of using a Live model for hearing and replying.
-- Gradium's nearest cluster to India is in Paris; the round trip is part of the 450–650 ms
-  Gradium step. Hosting the app near Vobiz (Mumbai) removes the tunnel hop.
+- Gradium's nearest cluster to India is in Paris. Hosting the app near Vobiz (Mumbai) removes the
+  tunnel hop.
 - The webhooks only log. Add Vobiz signature verification (`X-Vobiz-Signature-V3`) before acting
   on them.
 
