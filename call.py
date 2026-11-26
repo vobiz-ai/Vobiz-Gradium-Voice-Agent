@@ -1,4 +1,4 @@
-"""call.py: place an outbound Vobiz call into the Gradium agent.
+"""call.py: place an outbound Vobiz call into the agent.
 
     python call.py --to +33XXXXXXXXX
     python call.py --to +33XXXXXXXXX --host abc123.ngrok-free.app
@@ -72,7 +72,7 @@ def main() -> None:
     if r.status_code >= 400:
         # 401 credentials, 402 balance, "from number ... not owned" = the DID is another account's
         sys.exit(1)
-    print("\nAnswer the phone and talk. Watch app.py for the caller: and agent: lines.")
+    print("\nAnswer the phone and talk. Watch app.py for the caller:, agent: and latency lines.")
 
 
 if __name__ == "__main__":

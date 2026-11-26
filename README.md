@@ -1,167 +1,125 @@
-# Vobiz Gradium Voice Agent
+# Vobiz × Gradium voice agent (Gemini Live)
 
-A real-time phone agent built on the [Vobiz](https://vobiz.ai) XML API and
-[Gradium](https://gradium.ai)'s speech models. A caller dials a Vobiz number, speaks naturally, and
-can interrupt the agent mid-sentence.
+A phone agent on a Vobiz number. **Gemini Live** listens to the caller, decides when they have
+finished and writes the reply; **Gradium** speaks it. The caller can interrupt at any time.
 
-Vobiz streams the call audio over a bidirectional WebSocket. This server is a thin bridge: it sends
-the caller's audio to Gradium speech-to-text, the transcript to Gemini, and streams Gradium
-text-to-speech back to the caller. Gradium is a speech layer with no LLM or telephony interface, so
-the bridge owns the turn-taking and the reply text.
-
-It uses Gradium's public beta TTS model (`gradium-tts-beta-202611`) by default and passes 8 kHz
-µ-law straight through with no resampling.
-
-## Architecture
-
-```mermaid
-flowchart LR
-    caller(["Caller"]) -->|PSTN| vobiz["Vobiz<br/>media stream"]
-    vobiz -->|media| bridge["Bridge<br/>app.py + bridge.py"]
-    bridge -->|"audio (ulaw_8000)"| stt["Gradium STT"]
-    stt -->|"text · VAD steps"| bridge
-    bridge -->|history| llm["Gemini"]
-    llm -->|sentences| bridge
-    bridge -->|sentences| tts["Gradium TTS"]
-    tts -->|"audio (ulaw_8000)"| bridge
-    bridge -->|playAudio| vobiz
-    vobiz --> caller
-    stt -.->|"caller speaks"| bridge
-    bridge -.->|"clearAudio (barge-in)"| vobiz
+```
+caller ──PSTN── Vobiz ──mu-law 8 kHz──► bridge ──PCM 16 kHz──► Gemini Live (gemini-3.8-live)
+                      ◄──playAudio────  bridge ◄──mu-law 8 kHz── Gradium TTS ◄── reply text
 ```
 
-A turn: Vobiz fetches `/answer` and gets a `<Stream>` document, then opens `/media/<secret>`. The
-bridge opens one Gradium STT session for the call and speaks a greeting. When Gradium's voice
-activity detection (VAD) reports sustained silence, the bridge flushes STT, sends the transcript to
-Gemini, and streams each reply sentence to Gradium TTS while Gemini is still writing the next one.
+## Why this shape
+
+The usual cascade is speech-to-text, then end-of-turn detection, then a text model, then
+text-to-speech: four hops, each waiting for the last. Here one Gemini Live connection does the
+first three. Live models answer only in audio, so the bridge asks for a **transcript** of that
+audio, sends the transcript to Gradium word by word, and discards Gemini's audio.
+
+Measured on real calls from India (Vobiz Mumbai, bridge in Bengaluru behind a tunnel), from the
+caller's last loud frame to the first agent audio sent back to Vobiz:
+
+| | Speech-to-text + text model + TTS | This repo |
+|---|---|---|
+| Caller stops → reply text starts | ~1.4 s (STT flush 0.6 s + Gemini Flash Lite 0.8 s) | **0.65–0.86 s** |
+| Reply text → first audio | ~0.8 s (new TTS socket 0.6 s + synthesis 0.2 s) | **0.47–0.65 s** |
+| **Caller stops → agent speaks** | **~2.5–3 s** | **1.3–1.46 s (median 1.35 s)** |
+
+Where the remaining time goes:
+
+- **~300-500 ms** is the pause Gemini waits for before it decides the caller is done
+  (`SILENCE_MS`, default 500: at 300, callers who paused mid-sentence in Hindi were cut off and
+  the rest of the sentence was mis-transcribed as a separate turn).
+- **~350–550 ms** is Gemini starting its reply after that.
+- **~470–650 ms** is Gradium: it needs a few words of lookahead before it starts speaking. Its
+  nearest cluster to India is Paris (`api.gradium.ai` resolves there; `us.api.gradium.ai` is in
+  Virginia and is slower from India), so each exchange also carries a ~140 ms round trip.
+  Gradium's `<flush>` tag would start audio ~400 ms sooner, but on every test it put a 1.5–2 s
+  pause into the sentence, so the bridge does not use it.
+
+What the bridge does to keep latency down:
+
+- **The TTS socket is opened before the turn.** Opening one (TCP, TLS, setup, ready) costs about
+  600 ms from India. A ready spare is kept open and refreshed every ~15 s.
+- **Reply words are streamed to Gradium as they arrive**, whole words only (Gradium joins
+  messages with a space, so a word split across two chunks would be spoken as two).
+- **No resampling on the way out.** Gradium returns 8 kHz mu-law, which is exactly what the Vobiz
+  stream plays; inbound mu-law is decoded and upsampled to 16 kHz for Gemini.
+- **20 ms playAudio frames**, so `clearAudio` stops the agent quickly on barge-in.
 
 ## Quick start
 
-Requires **Python 3.10 or later**.
+Python 3.10+.
 
 ```bash
-python3 -m venv .venv && source .venv/bin/activate     # Windows: .venv\Scripts\activate
+python3 -m venv .venv && source .venv/bin/activate
 pip install -r requirements.txt
-cp .env.example .env
-```
-
-Set these in `.env`:
-
-```bash
-GRADIUM_API_KEY=your_key
-GEMINI_API_KEY=your_key     # optional: without it the agent gives a fixed demo reply
-STREAM_SECRET=              # openssl rand -hex 16
-PUBLIC_HOSTNAME=            # filled in below
-```
-
-Start a tunnel (the server binds loopback), put its bare hostname in `PUBLIC_HOSTNAME`, and run:
-
-```bash
-cloudflared tunnel --url http://127.0.0.1:5050    # or: ngrok http 5050
+cp .env.example .env        # set GRADIUM_API_KEY, GEMINI_API_KEY, STREAM_SECRET
+cloudflared tunnel --url http://127.0.0.1:5050   # put its host in PUBLIC_HOSTNAME
 python app.py
 ```
 
-`GET /health` shows the resolved model, voice, language and audio profile.
+**Inbound:** in the [Vobiz console](https://console.vobiz.ai), create a Voice Application with
+Answer URL `https://PUBLIC_HOSTNAME/answer` (POST) and Hangup URL `https://PUBLIC_HOSTNAME/hangup`,
+and attach a number to it.
 
-> **Set `STREAM_SECRET` before you share the tunnel URL.** An accepted `/media` socket opens billed
-> Gradium sessions on your key, so while it is unset anyone who learns the hostname can start one.
+**Outbound:** set `VOBIZ_AUTH_ID`, `VOBIZ_AUTH_TOKEN`, `FROM_NUMBER` in `.env`, then
+`python call.py --to +91XXXXXXXXXX`. Calls are billed and ring a real phone.
 
-**Docker:** `docker build -t vobiz-gradium .`, then run it with `-p 5050:8080` and the same
-variables as `-e` flags. The container listens on `8080` and binds `0.0.0.0`.
+Each turn logs its latency:
 
-## Calls
-
-**Inbound.** In the [Vobiz console](https://console.vobiz.ai), create a Voice Application with
-Answer URL `https://PUBLIC_HOSTNAME/answer` (`POST`) and Hangup URL `https://PUBLIC_HOSTNAME/hangup`,
-then attach a number to it and call it.
-
-**Outbound.** Set `VOBIZ_AUTH_ID`, `VOBIZ_AUTH_TOKEN` and `FROM_NUMBER` (a DID you own) in `.env`:
-
-```bash
-python call.py --to +33XXXXXXXXX
-python call.py --dry-run              # print the payload without dialling
+```
+caller: What are you doing by the way? What's your name?
+turn 2: caller stopped -> first reply text 820 ms
+turn 2: caller stopped -> first audio sent 1308 ms (Gradium 487 ms after first text)
 ```
 
-Outbound calls are billed and ring a real phone, so only call numbers you own or may call.
+## Test without a phone
 
-## Endpoints
+```bash
+python -m pytest            # whole call loop with fake Gemini and Gradium, no keys needed
+python mock_vobiz.py        # plays the Vobiz side against a running app.py, real Gemini + Gradium
+```
 
-| Method | Path | Description |
-|--------|------|-------------|
-| GET/POST | `/answer` | Returns the `<Stream>` XML |
-| WS | `/media/<secret>` | Bidirectional media stream, one socket per call |
-| POST | `/stream-status` | `<Stream statusCallbackUrl>` lifecycle events (logged) |
-| POST | `/hangup` | Call-ended webhook (logged) |
-| GET | `/health` | Resolved configuration, no secrets |
+`mock_vobiz.py` speaks a question as real-time 20 ms frames, reports the time to the first reply
+audio, and saves each agent turn to `out/turn-N.wav`.
 
 ## Configuration
 
-See [`.env.example`](./.env.example) for every setting with comments. The main ones:
+| Variable | Default | |
+|---|---|---|
+| `GRADIUM_API_KEY` | required | Gradium text-to-speech |
+| `GEMINI_API_KEY` | required | Gemini Live |
+| `PUBLIC_HOSTNAME` | required | Host Vobiz reaches; bare hostname |
+| `STREAM_SECRET` | unset | Secret path segment of the media socket, checked before it is accepted |
+| `LIVE_MODEL` | `gemini-3.8-live` | `gemini-3.1-flash-live-preview` also works, ~100 ms slower to start |
+| `SILENCE_MS` | `500` | Pause that ends the caller's turn. 300 answers ~200 ms sooner but cuts in on mid-sentence pauses |
+| `SYSTEM_PROMPT`, `GREETING` | short phone defaults | |
+| `GRADIUM_MODEL` | `gradium-tts-beta-202611` | `default` is the stable model; the beta is ~20 ms faster to first audio |
+| `GRADIUM_VOICE_ID` | `YTpq7expH9539ERJ` | |
+| `GRADIUM_URL` | `wss://api.gradium.ai/api/speech/tts` | Routed to the nearest cluster |
+| `HTTP_PORT` / `PORT`, `BIND_HOST`, `MAX_CALLS` | `5050`, `127.0.0.1`, `20` | |
 
-| Variable | Default | Description |
-|----------|---------|-------------|
-| `GRADIUM_API_KEY` | required | Gradium key for STT and TTS |
-| `PUBLIC_HOSTNAME` | required | Public host Vobiz reaches: bare hostname, no path |
-| `STREAM_SECRET` | unset | Alphanumeric secret in the media socket's URL path, checked before the socket is accepted |
-| `GEMINI_API_KEY` | unset | Unset runs demo mode with a fixed reply |
-| `LLM_MODEL` | `gemini-3.1-flash-lite` | Use a fast model: reply latency is audible on a call |
-| `GRADIUM_MODEL` | `gradium-tts-beta-202611` | `default` is the stable model; the beta can still change |
-| `GRADIUM_VOICE_ID` | `YTpq7expH9539ERJ` | Voice from the Gradium library |
-| `STT_LANGUAGE` | `any` | `en`, `fr`, `es`, `pt`, `de` or `any` |
-| `SYSTEM_PROMPT`, `GREETING` | short defaults | The agent's instructions and first words |
-| `VAD_THRESHOLD`, `VAD_STEPS` | `0.5`, `3` | Turn end: this many consecutive 80 ms silent steps. Raise them if callers get cut off |
-| `BARGE_IN_MIN_WORDS` | `2` | Words the caller must say before the agent is interrupted, so a cough or "uh-huh" is ignored |
+## Behaviour notes
 
-## Audio
+- **Barge-in is decided by the bridge, from the caller's audio.** The agent stops after
+  ~300 ms (`BARGE_IN_MS`) of caller audio well above the line's noise floor (4x the 20th
+  percentile of the last 5 s). A cough or a tap is shorter and does not stop it. Gemini's own
+  `interrupted` flag is not used for this: on real calls it fired on line noise, and with a low
+  start sensitivity it stopped firing at all. A reply Gemini starts in answer to noise while the
+  agent is still talking is dropped. The end-of-call log prints the noise floor, threshold and
+  peak level, to tune `BARGE_IN_MS` from real calls.
+- **Gradium is told the text is complete on `generation_complete`.** Gemini sends `turn_complete`
+  only after its own audio would have finished playing; with a short reply Gradium waits for that
+  signal before speaking, which cost 3-4 s per turn before this change.
+- **Playback gaps are logged.** If Gradium audio arrives later than the playback position, the
+  caller hears silence mid-sentence; each turn logs those gaps and how the reply text arrived.
+- **Gemini audio is generated and billed but not played.** The transcript is what Gradium speaks.
+- **Hindi and other languages:** Gemini hears and answers in the caller's language. Gradium's own
+  speech-to-text (not used here) writes Hindi in Urdu script; Gemini does not have that problem.
+- The Vobiz `<Stream>` needs `keepCallAlive="true"` and, with `bidirectional="true"`,
+  `audioTrack="inbound"`. Vobiz sends no inbound `stop`: the socket closing is the hang-up.
+- Webhooks only log; add `X-Vobiz-Signature-V3` verification before acting on them.
 
-Both profiles are pure passthrough: nothing is resampled or transcoded.
-
-|---|---|---|---|
-| `mulaw` | `audio/x-mulaw;rate=8000` | `ulaw_8000` / `ulaw_8000` | mu-law 8000 |
-| `l16` | `audio/x-l16;rate=16000` | `pcm_16000` / `pcm_24000` | L16 24000 |
-
-Inbound L16 is big-endian on the Vobiz wire, so the bridge byte-swaps it for Gradium. Gradium
-returns 80 ms chunks; the bridge re-slices them into exact 20 ms frames so `clearAudio` stays
-responsive.
-
-## Sessions and errors
-
-- One Gradium STT session per call. It reconnects with backoff if it drops, while the Vobiz socket
-  stays open; caller audio during the gap is dropped, not replayed.
-- One short-lived TTS socket per spoken turn, with one connect retry.
-- Gradium `error` frames end that socket and are logged; the call stays up.
-- **Barge-in:** when the caller says at least `BARGE_IN_MIN_WORDS` words over the agent, the bridge
-  cancels the turn, sends `clearAudio`, and waits for `clearedAudio` before playing anything new.
-- Vobiz sends no inbound `stop` on hangup: the socket closing ends the call.
-
-## Testing
-
-```bash
-pip install -r requirements-dev.txt && python -m pytest     # no network, no keys
-```
-
-The suite runs the whole call loop against a fake Vobiz and fake Gradium sockets.
-
-## Troubleshooting
-
-| Symptom | Fix |
-|---|---|
-| Call hangs up immediately | Check `keepCallAlive="true"` and `audioTrack="inbound"` |
-| Silence or garbled audio | `<Stream contentType>` must match `AUDIO_MODE`, and `bidirectional="true"` must be set |
-| The same reply every time | `GEMINI_API_KEY` is unset (demo mode) |
-| Agent cuts the caller off | Raise `VAD_THRESHOLD` or `VAD_STEPS` |
-
-## Resources
-
-[Vobiz `<Stream>`](https://www.vobiz.ai/docs/xml/stream) ·
-[Gradium WebSocket lifecycle](https://docs.gradium.ai/guides/websocket-lifecycle) ·
-[Gradium telephony audio](https://docs.gradium.ai/guides/recipes/telephony-audio.md)
-
-## Built by Team Vobiz
-
-[Vobiz](https://vobiz.ai) is a programmable voice and SIP-trunking platform. This reference
-implementation is maintained by the Vobiz team.
-
-## License
+## Licence
 
 [MIT](./LICENSE) © Vobiz
