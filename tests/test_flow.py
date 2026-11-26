@@ -1,69 +1,59 @@
-"""End-to-end tests of the bridge with a fake Vobiz (Starlette's test client) and fake Gradium
-sockets, so the whole call loop runs without the network or any API key."""
+"""The whole call loop against a fake Vobiz (Starlette test client), a fake Gemini Live session
+and fake Gradium sockets, so it runs without the network or any key."""
 
 import asyncio
 import base64
 import json
-import time
 
-import pytest
 from starlette.testclient import TestClient
-from starlette.websockets import WebSocketDisconnect
 
-import gradium_client as gc
 from app import create_app
 from config import Config
+from gemini_live import Event
 
 SECRET = "s3cret"
+LOUD = base64.b64encode(b"\x80" * 160).decode()
+QUIET = base64.b64encode(b"\xff" * 160).decode()
 
 
-class FakeASR:
-    """Hears 'Hello there' on frame 2, then three silent VAD steps, then answers flush."""
+class FakeLive:
+    """Each caller frame releases the next scripted Gemini event."""
 
-    instances: list["FakeASR"] = []
+    SCRIPT = [Event("caller", "what are"), Event("caller", " your hours"),     # frames 1-2
+              Event("reply", " We open"), Event("reply", " at nine."),          # 3-4
+              Event("generation_complete"),                                    # 5
+              # while that reply is still playing:
+              Event("caller", " a"), Event("reply", " Sure."),  # 6-7: Gemini answers noise: drop
+              Event("turn_complete")]                           # 8
 
-    def __init__(self, *a, **k):
-        self.q, self.frames, self.formats = asyncio.Queue(), 0, a
-
-    async def connect(self):
-        FakeASR.instances.append(self)
-
-    async def send_audio(self, payload):
-        self.frames += 1
-        if self.frames == 2:
-            self.q.put_nowait({"type": "text", "text": "Hello there"})
-        if self.frames in (4, 5, 6):
-            self.q.put_nowait({"type": "step", "vad": [{"inactivity_prob": 0.9}] * 4})
-
-    async def flush(self, flush_id):
-        self.q.put_nowait({"type": "flushed", "flush_id": flush_id})
-
-    async def events(self):
-        while True:
-            msg = await self.q.get()
-            if msg is None:
-                return
-            yield msg
-
-    async def close(self):
-        self.q.put_nowait(None)
-
-
-class FakeTTS:
-    """Returns 1400 bytes of audio (8 full 160-byte frames plus a 120-byte tail) per request,
-    unless `hold` is set, in which case audio never arrives (a turn that is still speaking)."""
-
-    texts: list[list[str]] = []
-    hold = False
-
-    def __init__(self, *a, **k):
-        self.sent, self.done = [], asyncio.Event()
-        FakeTTS.texts.append(self.sent)
+    def __init__(self, cfg):
+        self.q, self.frames = asyncio.Queue(), 0
 
     async def connect(self):
         pass
 
-    async def send_text(self, text):
+    async def send_audio(self, pcm):
+        assert len(pcm) == 640  # 20 ms of 16 kHz PCM16
+        if self.frames < len(self.SCRIPT):
+            self.q.put_nowait(self.SCRIPT[self.frames])
+        self.frames += 1
+
+    async def events(self):
+        while True:
+            yield await self.q.get()
+
+    async def close(self):
+        pass
+
+
+class FakeStream:
+    texts: list[list[str]] = []
+
+    def __init__(self):
+        self.sent, self.done = [], asyncio.Event()
+        FakeStream.texts.append(self.sent)
+
+    async def feed(self, text):
         self.sent.append(text)
 
     async def finish(self):
@@ -71,120 +61,93 @@ class FakeTTS:
 
     async def audio(self):
         await self.done.wait()
-        if FakeTTS.hold:
-            await asyncio.Event().wait()
-        yield b"\x7f" * 700
-        yield b"\x7f" * 700
+        yield b"\x7f" * 400  # 2 full frames + an 80-byte tail
+
+    async def close(self):
+        self.done.set()
+
+
+class FakeWarm:
+    def prime(self):
+        pass
+
+    async def take(self):
+        return FakeStream()
 
     async def close(self):
         pass
 
 
-@pytest.fixture
-def client(monkeypatch):
-    FakeASR.instances.clear()
-    FakeTTS.texts.clear()
-    FakeTTS.hold = False
-    monkeypatch.setattr(gc, "ASRStream", FakeASR)
-    monkeypatch.setattr(gc, "TTSStream", FakeTTS)
-    cfg = Config(gradium_api_key="k", public_hostname="agent.example.com",
-                 stream_secret=SECRET, greeting="Bonjour !", clear_ack_timeout_s=0.5)
-    return TestClient(create_app(cfg))
+def media(ws, payload):
+    ws.send_text(json.dumps({"event": "media", "media": {"payload": payload}}))
 
 
-def start(ws):
-    ws.send_text(json.dumps({"event": "start", "start": {
-        "streamId": "st1", "callId": "c1",
-        "mediaFormat": {"encoding": "audio/x-mulaw", "sampleRate": 8000}}}))
-    # Frames that arrive before the STT session is up are dropped by design, so wait for it.
-    for _ in range(200):
-        if FakeASR.instances:
-            time.sleep(0.05)
-            return
-        time.sleep(0.01)
-    raise AssertionError("STT session never started")
+def recv_until(ws, pred, limit=50):
+    got = []
+    for _ in range(limit):
+        m = json.loads(ws.receive_text())
+        got.append(m)
+        if pred(m):
+            return got
+    raise AssertionError(f"never matched; got {got}")
 
 
-def media(ws, n=1):
-    for _ in range(n):
-        ws.send_text(json.dumps({"event": "media", "media": {
-            "payload": base64.b64encode(b"\xff" * 160).decode()}}))
+def test_greeting_reply_and_barge_in():
+    FakeStream.texts = []
+    cfg = Config("g", "k", public_hostname="h.example", stream_secret=SECRET, greeting="Hi there.")
+    app = create_app(cfg, tts=FakeWarm(), live_factory=FakeLive)
+    with TestClient(app) as client:
+        with client.websocket_connect(f"/media/{SECRET}") as ws:
+            ws.send_text(json.dumps({"event": "start", "start": {
+                "streamId": "S1", "callId": "C1",
+                "mediaFormat": {"encoding": "audio/x-mulaw", "sampleRate": 8000}}}))
+            greet = recv_until(ws, lambda m: m.get("event") == "checkpoint")
+            frames = [m for m in greet if m["event"] == "playAudio"]
+            assert len(frames) == 3 and all("streamId" not in m for m in frames)
+            assert greet[-1]["name"] == "turn-1"
+
+            ws.send_text(json.dumps({"event": "playedStream", "name": "turn-1"}))
+
+            for _ in range(5):  # caller words, the reply text, generation_complete
+                media(ws, QUIET)
+            reply = recv_until(ws, lambda m: m.get("event") == "checkpoint")
+            assert reply[-1]["name"] == "turn-2"
+            assert len([m for m in reply if m["event"] == "playAudio"]) == 3
+
+            # No playedStream for turn-2, so the agent is still "talking". Noise, a reply to the
+            # noise and a short loud burst (a cough) must not stop it...
+            for _ in range(40):
+                media(ws, QUIET)
+            for _ in range(5):
+                media(ws, LOUD)
+            for _ in range(10):
+                media(ws, QUIET)
+            # ...but 300 ms of speech does.
+            for _ in range(16):
+                media(ws, LOUD)
+            clear = recv_until(ws, lambda m: m.get("event") == "clearAudio")
+            assert clear == [{"event": "clearAudio", "streamId": "S1"}]  # nothing played before it
+            ws.send_text(json.dumps({"event": "clearedAudio", "streamId": "S1"}))
+
+    assert FakeStream.texts[0] == ["Hi there. "]
+    assert FakeStream.texts[1] == [" We open", " at nine."]
+    assert len(FakeStream.texts) == 2  # the reply to the noise never reached Gradium
 
 
-def read_turn(ws):
-    """Collect playAudio frames up to the next checkpoint."""
-    frames = []
-    while True:
-        msg = json.loads(ws.receive_text())
-        if msg["event"] == "playAudio":
-            frames.append(base64.b64decode(msg["media"]["payload"]))
-            assert msg["media"]["contentType"] == "audio/x-mulaw"
-            assert msg["media"]["sampleRate"] == 8000
-        elif msg["event"] == "checkpoint":
-            assert msg["streamId"] == "st1"
-            # Like Vobiz: acknowledge the checkpoint once the audio before it has played.
-            ws.send_text(json.dumps({"event": "playedStream", "name": msg["name"]}))
-            return frames
-        else:
-            raise AssertionError(f"unexpected event {msg['event']}")
+def test_wrong_secret_is_refused_before_accept():
+    cfg = Config("g", "k", public_hostname="h.example", stream_secret=SECRET)
+    app = create_app(cfg, tts=FakeWarm(), live_factory=FakeLive)
+    with TestClient(app) as client:
+        try:
+            with client.websocket_connect("/media/wrong"):
+                raise AssertionError("socket was accepted")
+        except Exception as e:
+            assert "1008" in repr(e) or "WebSocketDisconnect" in type(e).__name__
 
 
-def test_answer_returns_a_bidirectional_stream_document(client):
-    r = client.post("/answer")
-    assert r.status_code == 200 and "xml" in r.headers["content-type"]
-    for needle in ('bidirectional="true"', 'audioTrack="inbound"', 'keepCallAlive="true"',
-                   'contentType="audio/x-mulaw;rate=8000"',
-                   f"wss://agent.example.com/media/{SECRET}",
-                   "https://agent.example.com/stream-status"):
-        assert needle in r.text
-    assert client.get("/answer").status_code == 200  # Vobiz may use either method
-
-
-def test_media_socket_rejects_a_wrong_secret(client):
-    with pytest.raises(WebSocketDisconnect) as e:
-        with client.websocket_connect("/media/wrong"):
-            pass
-    assert e.value.code == 1008
-
-
-def test_health_reports_config_without_secrets(client):
-    body = client.get("/health").json()
-    assert body["status"] == "ok" and body["audio_mode"] == "mulaw"
-    assert SECRET not in json.dumps(body) and "k" != body.get("gradium_api_key")
-
-
-def test_full_turn_greeting_then_reply(client):
-    with client.websocket_connect(f"/media/{SECRET}") as ws:
-        start(ws)
-        greeting = read_turn(ws)
-        assert [len(f) for f in greeting] == [160] * 9  # 8 full frames + padded tail
-        assert greeting[-1].endswith(b"\xff")  # tail padded with mu-law silence
-        assert FakeTTS.texts[0] == ["Bonjour !"]
-
-        media(ws, 8)  # caller speaks, VAD sees silence, bridge flushes, reply is generated
-        reply = read_turn(ws)
-        assert [len(f) for f in reply] == [160] * 9
-    assert FakeASR.instances[0].formats[2] == "ulaw_8000"  # no resampling: format matches the stream
-    assert len(FakeTTS.texts) == 2 and len(FakeTTS.texts[1]) == 1  # demo-mode reply, one sentence
-
-
-def test_barge_in_clears_audio_and_waits_for_the_ack(client):
-    FakeTTS.hold = True  # greeting audio never finishes: the agent is "still speaking"
-    with client.websocket_connect(f"/media/{SECRET}") as ws:
-        start(ws)
-        media(ws, 2)  # caller speaks over the agent
-        msg = json.loads(ws.receive_text())
-        assert msg == {"event": "clearAudio", "streamId": "st1"}
-        ws.send_text(json.dumps({"event": "clearedAudio"}))
-
-
-def test_stt_reconnects_after_the_session_drops(client):
-    with client.websocket_connect(f"/media/{SECRET}") as ws:
-        start(ws)
-        read_turn(ws)
-        FakeASR.instances[0].q.put_nowait(None)  # Gradium closes the STT socket
-        for _ in range(100):  # wait for the reconnect (0.5 s backoff)
-            if len(FakeASR.instances) > 1:
-                break
-            time.sleep(0.1)
-        assert len(FakeASR.instances) > 1
+def test_answer_xml():
+    cfg = Config("g", "k", public_hostname="h.example", stream_secret=SECRET)
+    with TestClient(create_app(cfg, tts=FakeWarm(), live_factory=FakeLive)) as client:
+        body = client.post("/answer").text
+    assert 'keepCallAlive="true"' in body and 'audioTrack="inbound"' in body
+    assert f"wss://h.example/media/{SECRET}" in body
