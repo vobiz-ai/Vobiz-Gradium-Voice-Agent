@@ -21,6 +21,7 @@ speaks it. Callers can interrupt at any time, and background noise does not cut 
 - [Quick start](#quick-start)
 - [Making calls](#making-calls)
 - [Configuration](#configuration)
+- [Models and voices](#models-and-voices)
 - [Testing](#testing)
 - [Project structure](#project-structure)
 - [How interruptions and noise are handled](#how-interruptions-and-noise-are-handled)
@@ -189,6 +190,75 @@ Outbound calls are billed and ring a real phone; call only numbers you may call.
 **Tuning:** if callers are cut off mid-sentence, raise `SILENCE_MS`. If noise still interrupts
 the agent, raise `BARGE_IN_MS`. If callers cannot interrupt, lower it. Check the end-of-call log
 line (noise floor, threshold, peak) first.
+
+---
+
+## Models and voices
+
+Every model and voice is an environment variable, so you can try a different combination by
+editing `.env` and restarting `app.py`. No code changes are needed.
+
+### Gemini Live model (`LIVE_MODEL`)
+
+| Model | Notes |
+|---|---|
+| `gemini-3.8-live` | Default. The quickest to start replying on real phone calls in our tests |
+| `gemini-3.1-flash-live-preview` | Fast first word, but streams the reply transcript more slowly, so Gradium starts later |
+| `gemini-2.5-flash-native-audio-latest` | Older; noticeably slower to reply |
+
+Which Live models your key can use (the ones that support `bidiGenerateContent`):
+
+```bash
+curl -s "https://generativelanguage.googleapis.com/v1beta/models?pageSize=300&key=$GEMINI_API_KEY" \
+  | jq -r '.models[] | select(.supportedGenerationMethods | index("bidiGenerateContent")) | .name'
+```
+
+### Gradium model (`GRADIUM_MODEL`)
+
+| Model | Notes |
+|---|---|
+| `gradium-tts-beta-202611` | Default. Newest model: more expressive voices in English, French, German, Spanish and Portuguese, plus Italian, Dutch, Polish, Swedish, Norwegian, Finnish, Korean, Hindi and Arabic in preview. A beta, so it can still change |
+| `default` | Gradium's stable model |
+
+The bridge selects the model with `model_name` in the WebSocket setup message. `model_id` is not
+read there: a setup that only sends `model_id` gets the default model.
+
+### Voice (`GRADIUM_VOICE_ID`)
+
+List Gradium's voice catalog (about 1,400 voices) with name, language and tags:
+
+```bash
+curl -s -H "x-api-key: $GRADIUM_API_KEY" \
+  "https://eu.api.gradium.ai/api/voices/?include_catalog=true&limit=10000" \
+  | jq -r '.[] | [.uid, .name, .language, ([.tags[]? | "\(.category)=\(.value)"] | join(" "))] | @tsv'
+```
+
+Add `| grep region=in` for Indian voices (54 of them), or `grep use-case=Customer` for voices
+made for service calls. Indian voices tagged for customer service:
+
+| Female | Voice ID | Male | Voice ID |
+|---|---|---|---|
+| Brittany | `3bIdO9CHnAh_pRAf` | Arjun | `-_aUUFZaJ0CT1gks` |
+| Michelle | `lt88kyLfD8Mqemla` | Dhruv | `s66aKcU4KSKyjwdI` |
+| Devika | `raw0BkAlxk00Rqla` | Ishaan | `iKLP8IPCvPWXUNrU` |
+| Ishani | `61mM4BoJ1m33Vtg3` | Kabir | `woE3hpn61UcXwqR1` |
+| Meher | `boaVCXa3DasoyqVd` | Nikhil | `8TgDMl7FpO67k0zK` |
+| Rhea | `Do4GrN6D8JutWljh` | Rohan | `6bZQs2PCMk88RnYO` |
+| Tanvi | `YdKP5tDxV067LAfO` | | |
+
+### Example: a Hindi agent
+
+```bash
+LANGUAGE=Hindi
+GRADIUM_MODEL=gradium-tts-beta-202611
+GRADIUM_VOICE_ID=3bIdO9CHnAh_pRAf
+SILENCE_MS=500
+GREETING=नमस्ते! बताइए, आज मैं आपकी क्या मदद कर सकती हूँ?
+SYSTEM_PROMPT=You are a friendly phone assistant. Speak natural, conversational Hindi in Devanagari script. Answer in one or two short spoken sentences.
+```
+
+Match the grammar of the greeting and prompt to the voice: a female voice says "सकती हूँ", a male
+voice "सकता हूँ". Keep `SILENCE_MS` at 500 for Hindi; shorter pauses cut callers off mid-sentence.
 
 ---
 
