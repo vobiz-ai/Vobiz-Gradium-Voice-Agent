@@ -8,7 +8,7 @@ speaks it. Callers can interrupt at any time, and background noise does not cut 
 |---|---|
 | Telephony | Vobiz bidirectional `<Stream>`, 8 kHz mu-law |
 | Hearing + reply | Gemini Live, `gemini-3.8-live` |
-| Voice | Gradium TTS, `gradium-tts-beta-202611` |
+| Voice | Gradium TTS, `default` (Gradium's new model, Dec 2026) |
 | Languages | Whatever the caller speaks; tested in English and Hindi |
 | Stack | Python 3.10+, FastAPI, WebSockets |
 
@@ -179,7 +179,7 @@ Outbound calls are billed and ring a real phone; call only numbers you may call.
 | `GREETING` | English greeting | First thing the caller hears |
 | `SILENCE_MS` | `500` | Caller pause that ends the turn |
 | `BARGE_IN_MS` | `300` | Caller speech that interrupts the agent |
-| `GRADIUM_MODEL` | `gradium-tts-beta-202611` | Gradium TTS model (`default` is the stable one) |
+| `GRADIUM_MODEL` | `default` | Gradium TTS model; `default` is Gradium's current model |
 | `GRADIUM_VOICE_ID` | `YTpq7expH9539ERJ` | Gradium voice |
 | `GRADIUM_URL` | `wss://api.gradium.ai/api/speech/tts` | Gradium endpoint (routes to the nearest cluster) |
 | `HTTP_PORT` / `PORT` | `5050` | Server port (`PORT` wins, for hosting platforms) |
@@ -217,8 +217,10 @@ curl -s "https://generativelanguage.googleapis.com/v1beta/models?pageSize=300&ke
 
 | Model | Notes |
 |---|---|
-| `gradium-tts-beta-202611` | Default. Newest model: more expressive voices in English, French, German, Spanish and Portuguese, plus Italian, Dutch, Polish, Swedish, Norwegian, Finnish, Korean, Hindi and Arabic in preview. A beta, so it can still change |
-| `default` | Gradium's stable model |
+| `default` | Default. Gradium's new Text-to-Speech model, out of beta since December 2026: more expressive voices and the same low latency (speech starts in about 50 ms). Gradium lists English, French, German, Spanish and Portuguese |
+| `gradium-tts-beta-202611` | The beta name. It still works and now points to `default`, so existing `.env` files keep working |
+
+See Gradium's [launch post](https://gradium.ai/blog/new-tts-model-dec-2026) for benchmarks and samples.
 
 The bridge selects the model with `model_name` in the WebSocket setup message. `model_id` is not
 read there: a setup that only sends `model_id` gets the default model.
@@ -250,7 +252,6 @@ made for service calls. Indian voices tagged for customer service:
 
 ```bash
 LANGUAGE=Hindi
-GRADIUM_MODEL=gradium-tts-beta-202611
 GRADIUM_VOICE_ID=3bIdO9CHnAh_pRAf
 SILENCE_MS=500
 GREETING=नमस्ते! बताइए, आज मैं आपकी क्या मदद कर सकती हूँ?

@@ -33,7 +33,7 @@ class Config:
     barge_in_ms: int = 300  # caller speech that stops the agent mid-reply; a cough is shorter
     # Gradium speaks the reply.
     gradium_url: str = "wss://api.gradium.ai/api/speech/tts"
-    tts_model: str = "gradium-tts-beta-202611"
+    tts_model: str = "default"  # Gradium's current model (Dec 2026 release)
     voice_id: str = "YTpq7expH9539ERJ"
     # Transport
     stream_secret: str = ""
